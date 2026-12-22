@@ -130,6 +130,20 @@ def verify_cluster(dw):
     check("大窗口自动降 subvideo ≤ 30", s <= 30, str((r, s)))
     check("_fmt_sec 90 → 1 分 30 秒", dw._fmt_sec(90) == "1 分 30 秒", dw._fmt_sec(90))
 
+    # —— 2 秒试修窗口 preview_plan ——
+    t0, t1, pb = dw.preview_plan(30.0, 100.0, [(100, 100, 200, 200, 0.0, 100.0)], 1920, 1080)
+    check("试修窗口 29–31s", abs(t0 - 29.0) < 1e-6 and abs(t1 - 31.0) < 1e-6, f"{t0}-{t1}")
+    check("框时间裁成窗口内 0–2", abs(pb[0][4]) < 1e-6 and abs(pb[0][5] - 2.0) < 1e-6, str(pb[0]))
+    t0, t1, pb = dw.preview_plan(0.2, 100.0, [(100, 100, 200, 200, 0.0, 5.0)], 1920, 1080)
+    check("片头附近窗口夹到 0–2", t0 == 0.0 and abs(t1 - 2.0) < 1e-6 and abs(pb[0][5] - 2.0) < 1e-6,
+          f"{t0}-{t1} {pb}")
+    t0, t1, pb = dw.preview_plan(10.0, 1.5, [(100, 100, 200, 200, 0.0, 1.5)], 1920, 1080)
+    check("短片(<2s) 整段试修", t0 == 0.0 and abs(t1 - 1.5) < 1e-6, f"{t0}-{t1}")
+    t0, t1, pb = dw.preview_plan(30.0, 100.0, [(100, 100, 200, 200, 50.0, 60.0)], 1920, 1080)
+    check("窗口外没生效框 → 空", pb == [], str(pb))
+    t0, t1, pb = dw.preview_plan(30.0, 100.0, [(100, 100, 200, 200, 30.5, 31.5)], 1920, 1080)
+    check("半截框裁到窗口内（1.5–2.0）", abs(pb[0][4] - 1.5) < 1e-6 and abs(pb[0][5] - 2.0) < 1e-6, str(pb[0]))
+
 
 def verify_media(dw, ff):
     print("\n[3/5] 媒体：probe / 音轨判定 / 原声合回")
@@ -245,6 +259,7 @@ def verify_ui(dw):
               len(app.boxes) == 1 and app.boxes[0][0] == 100, str(app.boxes))
         check("删除后选中下标有效", app.sel in (0, None), str(app.sel))
         check("取消按钮 btn_cancel 在", hasattr(app, "btn_cancel"))
+        check("试修 2 秒按钮 btn_preview 在", hasattr(app, "btn_preview"))
         check("显存档位下拉 preset_box 在", hasattr(app, "preset_box"))
         check("默认显存档位 = 高画质", app.preset.get() == "高画质", app.preset.get())
     finally:

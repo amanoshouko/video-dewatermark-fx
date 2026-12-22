@@ -12,6 +12,7 @@
 输出会把原声无损合回去（-c:a copy；封不进 MP4 时自动降级 aac 192k，没音轨则直接输出）。
 点框内可选中任意旧框（橙黄粗框）再改时段或删除；显存档位三档（高画质/平衡/省显存，
 大窗口自动降 subvideo_length）；状态栏有剩余时间，取消按钮当场杀进程树。
+「试修 2 秒」只修当前时间轴位置前后 2 秒（裁片段后走同一流程），结果自动用播放器打开。
 
 为什么用 ProPainter 而不是 ffmpeg delogo：delogo 是把周围像素往中间抹，
 水印压在主体上时会留一片糊痕；ProPainter 是按时间序列重建被遮挡的区域，
@@ -193,6 +194,29 @@ def preset_params(name, cw, ch):
     return float(p["resize"]), sub
 
 
+def preview_plan(cur_time, dur, boxes, vw, vh, pad=8):
+    """2 秒试修的窗口 + 裁到窗口内的框（时间相对窗口起点）。
+
+    窗口：[cur_time-1, cur_time+1]，夹在 [0, dur]；片长短于 2 秒就整段。
+    返回 (t0, t1, [(x1,y1,x2,y2,a,b), …])；窗口内没框就是空列表。
+    """
+    dur = float(dur or 0.0)
+    if dur <= 2.0:
+        t0, t1 = 0.0, dur
+    else:
+        t0 = max(0.0, min(float(cur_time) - 1.0, dur - 2.0))
+        t1 = min(dur, t0 + 2.0)
+    pb = []
+    for (x1, y1, x2, y2, bt0, bt1) in boxes:
+        a = max(float(bt0), t0) - t0
+        b = min(float(bt1), t1) - t0
+        if b - a < 0.04:
+            continue
+        pb.append((max(0, x1 - pad), max(0, y1 - pad),
+                   min(vw, x2 + pad), min(vh, y2 + pad), a, b))
+    return t0, t1, pb
+
+
 def _fmt_sec(sec):
     """秒数 → “1 分 23 秒” 这种好读的格式。"""
     sec = int(max(0, round(sec)))
@@ -322,6 +346,8 @@ class App(tk.Tk):
         self.btn_cancel = ttk.Button(cfg, text="取消", command=self.cancel_run, width=8,
                                      state="disabled")
         self.btn_cancel.grid(row=2, column=5, sticky="e", pady=(8, 0), padx=(6, 0))
+        self.btn_preview = ttk.Button(cfg, text="试修 2 秒", command=self.preview_fix, width=11)
+        self.btn_preview.grid(row=2, column=3, sticky="e", pady=(8, 0), padx=(0, 6))
         self.pbar = ttk.Progressbar(cfg, mode="determinate", maximum=100)
         self.pbar.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(10, 0), padx=(0, 8))
         ttk.Label(cfg, textvariable=self.status, foreground="#666").grid(
@@ -740,7 +766,7 @@ class App(tk.Tk):
         self.status.set(f"加载模型中… 已等 {el} 秒")
         self.after(300, self._fake_tick)
 
-    def _run_propainter(self, video, work, final, boxes):
+    def _run_propainter(self, video, work, final, boxes, done_tag="done"):
         """只把水印周围一小块送去修复，处理完贴回原片。
 
         ProPainter 是整帧处理：水印才 270×97，却要为它算 1920×1102，
@@ -793,7 +819,7 @@ class App(tk.Tk):
             self._q.put(("log", "原视频没有音轨，直接输出画面"))
             shutil.copy2(cur, final)
 
-        self._q.put(("done", final))
+        self._q.put((done_tag, final))
 
     def _process_cluster(self, py, cur, work, cluster, ci, n, t0=0.0, t1=None):
         """处理一个时间段 + 裁剪窗口（可含多个近邻框），返回贴回后的视频路径。"""
@@ -947,6 +973,17 @@ class App(tk.Tk):
                             os.startfile(os.path.dirname(item[1]))
                     else:
                         self.status.set("已取消")
+                elif k == "preview_done":
+                    self._running = False
+                    self.btn_go.configure(state="normal")
+                    self.btn_cancel.configure(state="disabled")
+                    self.pbar.configure(value=100)
+                    self.status.set("试修完成（已打开预览）")
+                    self.log(f"试修输出: {item[1]}")
+                    try:
+                        os.startfile(item[1])
+                    except Exception:
+                        pass
                 elif k == "err":
                     self._running = False
                     self.btn_go.configure(state="normal")
@@ -966,6 +1003,66 @@ class App(tk.Tk):
         self._cancel = True
         self.status.set("正在取消…")
         self._kill_proc()
+
+    def preview_fix(self):
+        """试修 2 秒：只修当前时间轴位置前后 2 秒，确认效果后再跑全片。"""
+        if self._running:
+            return
+        v = self.video.get()
+        if not v or not os.path.exists(v):
+            messagebox.showwarning("先选视频", "选一个视频文件")
+            return
+        if not self.boxes:
+            messagebox.showwarning("先框选", "在预览画面上拖框，把水印圈住（可框多处）")
+            return
+        if not os.path.isdir(PROPAINTER):
+            messagebox.showerror("缺 ProPainter", f"找不到 {PROPAINTER}")
+            return
+
+        t0, t1, pb = preview_plan(self.cur_time, self.dur, self.boxes, self.vw, self.vh)
+        if not pb:
+            messagebox.showwarning(
+                "这 2 秒内没有水印框",
+                "把时间轴拖到有水印的位置，或者检查框的生效时段（灰色框表示此刻不生效）")
+            return
+
+        base = os.path.join(HERE, "_tmp")
+        os.makedirs(base, exist_ok=True)
+        work = tempfile.mkdtemp(prefix="prev_", dir=base)
+        clip = os.path.join(work, "clip.mp4")
+        ff = find_ffmpeg()
+        r = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
+                            "-ss", f"{t0:.3f}", "-t", f"{max(0.04, t1 - t0):.3f}", "-i", v,
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                            "-c:a", "aac", clip],
+                           capture_output=True, creationflags=CREATE_NO_WINDOW)
+        if r.returncode != 0:
+            messagebox.showerror("裁 2 秒片段失败",
+                                 (r.stderr or b"").decode("utf-8", "replace")[-300:])
+            return
+
+        out = os.path.join(base, time.strftime("preview_%H%M%S.mp4"))
+        self._running = True
+        self._cancel = False
+        self._got_real = False
+        self.btn_go.configure(state="disabled")
+        self.btn_cancel.configure(state="normal")
+        self.pbar.configure(mode="determinate", value=0)
+        self._fake_pct = 0
+        self._t0 = time.time()
+        self.status.set("试修中…")
+        self.log(f"2 秒试修: {t0:.1f}–{t1:.1f}s，{len(pb)} 个框")
+        self._fake_tick()
+
+        def work_fn():
+            try:
+                self._run_propainter(clip, work, out, pb, done_tag="preview_done")
+            except Exception:
+                self._q.put(("err", traceback.format_exc()))
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        threading.Thread(target=work_fn, daemon=True).start()
 
     def _kill_proc(self):
         """杀干净：只 kill 父进程的话，子进程可能活下来继续占显存。

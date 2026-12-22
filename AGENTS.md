@@ -62,6 +62,8 @@ F:\视频去水印\
 | `App._process_cluster(py, cur, work, cluster, ci, n, t0, t1)` | 裁剪（按时段 `-ss/-t`）→mask→ProPainter→时间窗羽化贴回，返回下一步视频路径 |
 | `PRESETS` / `preset_params(name, cw, ch)` | 显存档位：高画质 1.0/80、平衡 1.0/40、省显存 0.75/24；窗口面积 > 600000 px 自动把 subvideo 压到 ≤ 30 |
 | `_fmt_sec(sec)` | 秒数 → “1 分 23 秒” |
+| `preview_plan(cur_time, dur, boxes, vw, vh)` | 2 秒试修窗口 `[cur_time-1, cur_time+1]`（夹到 [0,dur]；片短于 2s 就整段）+ 裁到窗口内的框（时间相对窗口起点）|
+| `App.preview_fix()` | 试修按钮：裁 2 秒片段→走 `_run_propainter(..., done_tag="preview_done")`→`_pump` 收到后 `os.startfile` 打开结果；输出在 `_tmp/preview_HHMMSS.mp4` |
 | `App.sel` / `_sel_index()` / `del_box()` | 选中的框下标（默认最新那个）；`_drag_end` 里拖动 < 4px 当点击→点中哪个框就选中它；`del_box` 删选中 |
 | `App.cancel_run()` | 取消按钮：`_cancel=True` + 当场 `_kill_proc()`（不靠 worker 轮询，否则读输出阻塞时等很久）|
 
