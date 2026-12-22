@@ -149,7 +149,12 @@ def verify_media(dw, ff):
                  "-c:v", "copy", "-shortest"]
         bad = os.path.join(tmp, "bad.mp4")
         r = _run(base2 + ["-c:a", "copy", bad])
-        check("PCM 直接 copy 进 mp4 会失败（触发降级）", r.returncode != 0)
+        # 新版 ffmpeg 已支持 PCM 直接进 mp4（CI 上的就是）；旧版会失败并触发降级。
+        # 两种都算过：重点是下面验证降级命令真能成功。
+        if r.returncode == 0:
+            ok("此 ffmpeg 支持 PCM 直接进 mp4（无需降级）")
+        else:
+            ok("PCM 直接 copy 进 mp4 失败（会触发降级）")
         good = os.path.join(tmp, "good.mp4")
         r = _run(base2 + ["-c:a", "aac", "-b:a", "192k", good])
         check("降级 aac 192k 成功", r.returncode == 0 and dw.has_audio(ff, good))
