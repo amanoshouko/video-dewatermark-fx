@@ -60,6 +60,10 @@ F:\视频去水印\
 | `App._box_start_here` / `_box_end_here` / `_box_full_range` | 把最新框的 t0 / t1 改成当前帧 / 恢复全片 |
 | `App._run_propainter(video, work, final, boxes)` | `plan_jobs` → 逐任务 `_process_cluster` → 合原声 |
 | `App._process_cluster(py, cur, work, cluster, ci, n, t0, t1)` | 裁剪（按时段 `-ss/-t`）→mask→ProPainter→时间窗羽化贴回，返回下一步视频路径 |
+| `PRESETS` / `preset_params(name, cw, ch)` | 显存档位：高画质 1.0/80、平衡 1.0/40、省显存 0.75/24；窗口面积 > 600000 px 自动把 subvideo 压到 ≤ 30 |
+| `_fmt_sec(sec)` | 秒数 → “1 分 23 秒” |
+| `App.sel` / `_sel_index()` / `del_box()` | 选中的框下标（默认最新那个）；`_drag_end` 里拖动 < 4px 当点击→点中哪个框就选中它；`del_box` 删选中 |
+| `App.cancel_run()` | 取消按钮：`_cancel=True` + 当场 `_kill_proc()`（不靠 worker 轮询，否则读输出阻塞时等很久）|
 
 流程：`start()` → `_run_propainter()` → `jobs = plan_jobs(...)`，每个 job `(t0, t1, cluster)`：
 `crop_<i>.mp4`（`-ss t0 -t (t1-t0)`，全片则不加）→ `inference_propainter.py --video … --mask … --fp16 --resize_ratio 1.0`
@@ -115,6 +119,7 @@ F:\视频去水印\   ← 唯一实体，改这里
 | **分段水印** | 前 5 秒左上、后 5 秒右下；整片框着跑白修干净画面 | 框带 `[t0,t1]`；`plan_jobs()` 切时段；贴回用 `setpts` 位移 + `overlay enable` 只在该窗生效 |
 | **时间窗贴回别用 `-shortest`** | 加 `-shortest` 可能把输出截短；filter 不加也能在 main 结段时自然结束 | 用 `-map [v]` + `eof_action=pass`；e2e 验证过输出仍是原时长 |
 | **中间步骤越贴越糊** | 多窗口连续 re-encode | `step_<i>.mp4` 用 `-crf 14`（不是 16）|
+| **取消后 `_proc` 为 None** | `_kill_proc()` 会把 `self._proc = None`，之后 `self._proc.wait()` 会 AttributeError | 用 `proc = self._proc; rc = proc.wait() if proc else -1`，再判 `if self._cancel: done(None)` |
 | **输出没声音** | 旧版合成用 `-an`，成品无声 | 已合回原声（copy→aac 降级→无音轨直接出）|
 | **封不进 MP4 的音轨** | MKV 里 PCM/Opus 直接 copy 进 mp4 会失败 | 自动降级 `-c:a aac -b:a 192k` |
 | **strong kill 留僵尸** | 只 kill 父进程，ProPainter 子进程占着 6.4 GB 显存不放 | `taskkill /F /T` 杀整棵进程树 |

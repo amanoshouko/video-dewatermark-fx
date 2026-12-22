@@ -10,6 +10,8 @@
 就能把框限定在某个时段（前 5 秒左上、后 5 秒右下这种）；只把该时段裁出来送 ProPainter，
 其余时间原帧直通，贴回时用 setpts 平移 + overlay enable 时间窗。
 输出会把原声无损合回去（-c:a copy；封不进 MP4 时自动降级 aac 192k，没音轨则直接输出）。
+点框内可选中任意旧框（橙黄粗框）再改时段或删除；显存档位三档（高画质/平衡/省显存，
+大窗口自动降 subvideo_length）；状态栏有剩余时间，取消按钮当场杀进程树。
 
 为什么用 ProPainter 而不是 ffmpeg delogo：delogo 是把周围像素往中间抹，
 水印压在主体上时会留一片糊痕；ProPainter 是按时间序列重建被遮挡的区域，
@@ -170,6 +172,39 @@ def has_audio(ffmpeg, path):
     return "Audio:" in r.stderr
 
 
+# 显存档位：resize_ratio 越小越省显存（质量也略降）；subvideo_length 是分段长度
+PRESETS = {
+    "高画质": dict(resize=1.0, subvideo=80),
+    "平衡":   dict(resize=1.0, subvideo=40),
+    "省显存": dict(resize=0.75, subvideo=24),
+}
+BIG_WINDOW_PX = 600_000   # 裁剪窗口面积超过就自动降 subvideo_length
+
+
+def preset_params(name, cw, ch):
+    """显存档位 + 窗口尺寸 → (resize_ratio, subvideo_length)。
+
+    窗口太大（比如 4K 片子里一大块水印）时自动把 subvideo_length 压到 30 以下防 OOM。
+    """
+    p = PRESETS.get(name, PRESETS["高画质"])
+    sub = int(p["subvideo"])
+    if cw * ch > BIG_WINDOW_PX:
+        sub = min(sub, 30)
+    return float(p["resize"]), sub
+
+
+def _fmt_sec(sec):
+    """秒数 → “1 分 23 秒” 这种好读的格式。"""
+    sec = int(max(0, round(sec)))
+    if sec < 60:
+        return f"{sec} 秒"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m} 分 {s:02d} 秒"
+    h, m = divmod(m, 60)
+    return f"{h} 小时 {m:02d} 分"
+
+
 class App(tk.Tk):
     def __init__(self):
         # DPI 感知必须在建窗口之前设。只放在 __main__ 里的话，
@@ -189,6 +224,8 @@ class App(tk.Tk):
         self.info_txt = tk.StringVar(value="未选视频")
         self.region_txt = tk.StringVar(value="在画面上拖框把水印圈住（可框多处）")
         self.status = tk.StringVar(value="就绪")
+        self.sel_txt = tk.StringVar(value="选中框：无（在画面上点框可选中）")
+        self.preset = tk.StringVar(value="高画质")
 
         self.vw = self.vh = 0
         self.dur = 0.0
@@ -196,6 +233,7 @@ class App(tk.Tk):
         self._photo = None
         self.scale = 1.0
         self.boxes = []             # [(x1,y1,x2,y2,t0,t1), …] 原图坐标 + 生效时间段
+        self.sel = None             # 选中的框下标（改时段/删除作用于它；默认最新那个）
         self.cur_time = 0.0         # 时间轴当前定位（秒）
         self._seek_job = None
         self._drag = None
@@ -256,25 +294,34 @@ class App(tk.Tk):
         ttk.Label(cfg, textvariable=self.region_txt).grid(row=0, column=0, columnspan=4, sticky="w")
         ttk.Button(cfg, text="撤销上一个", command=self.undo_box, width=11).grid(
             row=0, column=4, sticky="e")
-        ttk.Button(cfg, text="清除全部", command=self.clear_box, width=10).grid(
+        ttk.Button(cfg, text="删除选中", command=self.del_box, width=9).grid(
             row=0, column=5, sticky="e", padx=(6, 0))
+        ttk.Button(cfg, text="清除全部", command=self.clear_box, width=10).grid(
+            row=0, column=6, sticky="e", padx=(6, 0))
 
-        # 最新画的框的生效时段（默认全片；可用时间轴定位后一键改成 从/到 当前帧）
+        # 选中框的生效时段（默认全片；用时间轴定位后一键改成 从/到 当前帧）
         tbox = ttk.Frame(cfg)
-        tbox.grid(row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
-        ttk.Label(tbox, text="最后一个框的生效时段：", foreground="#666").pack(side="left")
+        tbox.grid(row=1, column=0, columnspan=7, sticky="w", pady=(8, 0))
+        ttk.Label(tbox, textvariable=self.sel_txt, foreground="#666").pack(side="left")
         ttk.Button(tbox, text="起点 = 当前帧", command=self._box_start_here, width=13).pack(
             side="left", padx=(6, 0))
         ttk.Button(tbox, text="终点 = 当前帧", command=self._box_end_here, width=13).pack(
             side="left", padx=(6, 0))
         ttk.Button(tbox, text="恢复全片", command=self._box_full_range, width=10).pack(
             side="left", padx=(6, 0))
+        ttk.Label(tbox, text="  显存档位：", foreground="#666").pack(side="left")
+        self.preset_box = ttk.Combobox(tbox, textvariable=self.preset, values=list(PRESETS),
+                                       width=7, state="readonly")
+        self.preset_box.pack(side="left")
 
         ttk.Label(cfg, text="半分辨率重建 · 处理速度约 1.4 秒/帧",
                   foreground="#666").grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         self.btn_go = ttk.Button(cfg, text="开始处理", command=self.start, width=13)
         self.btn_go.grid(row=2, column=4, sticky="e", pady=(8, 0))
+        self.btn_cancel = ttk.Button(cfg, text="取消", command=self.cancel_run, width=8,
+                                     state="disabled")
+        self.btn_cancel.grid(row=2, column=5, sticky="e", pady=(8, 0), padx=(6, 0))
         self.pbar = ttk.Progressbar(cfg, mode="determinate", maximum=100)
         self.pbar.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(10, 0), padx=(0, 8))
         ttk.Label(cfg, textvariable=self.status, foreground="#666").grid(
@@ -379,11 +426,14 @@ class App(tk.Tk):
         self._rect_id = None
         for n, (x1, y1, x2, y2, t0, t1) in enumerate(self.boxes, 1):
             active = t0 - 1e-6 <= self.cur_time <= t1 + 1e-6
-            col = "#4ade80" if active else "#8b93a1"
+            if self.sel == n - 1:
+                col, wd = "#fbbf24", 3          # 选中：橙黄粗框
+            else:
+                col, wd = (("#4ade80" if active else "#8b93a1"), 2)
             self.canvas.create_rectangle(
                 ox + x1 * self.scale, oy + y1 * self.scale,
                 ox + x2 * self.scale, oy + y2 * self.scale,
-                outline=col, width=2)
+                outline=col, width=wd)
             self.canvas.create_text(
                 ox + x1 * self.scale + 4, oy + y1 * self.scale + 3, anchor="nw",
                 text=str(n), fill=col, font=("Consolas", 10, "bold"))
@@ -417,62 +467,100 @@ class App(tk.Tk):
         x1, x2 = sorted((self._drag[0], x))
         y1, y2 = sorted((self._drag[1], y))
         if x2 - x1 < 4 or y2 - y1 < 4:
+            # 点了一下（没拖动）：如果点在某框里 → 选中它（供改时段/删除）
+            px, py = self._drag
+            for i in range(len(self.boxes) - 1, -1, -1):
+                bx1, by1, bx2, by2 = self.boxes[i][:4]
+                if bx1 <= px <= bx2 and by1 <= py <= by2:
+                    self.sel = i
+                    break
             self._drag = None
+            self._update_region_text()
+            self._redraw()
             return
         self.boxes.append((int(x1), int(y1), int(x2), int(y2),
                            0.0, float(self.dur or 0.0)))
+        self.sel = len(self.boxes) - 1
         self._drag = None
         self._update_region_text()
         self._redraw()
 
     def _update_region_text(self):
         if not self.boxes:
+            self.sel = None
             self.region_txt.set("在画面上拖框把水印圈住（可框多处）")
+            self.sel_txt.set("选中框：无（在画面上点框可选中）")
             return
+        if self.sel is None or not (0 <= self.sel < len(self.boxes)):
+            self.sel = len(self.boxes) - 1
         parts = []
         for i, (x1, y1, x2, y2, t0, t1) in enumerate(self.boxes, 1):
-            parts.append(f"#{i} {x2-x1}×{y2-y1} @({x1},{y1}) {t0:.1f}–{t1:.1f}s")
+            mark = "▶" if i - 1 == self.sel else ""
+            parts.append(f"{mark}#{i} {x2-x1}×{y2-y1} @({x1},{y1}) {t0:.1f}–{t1:.1f}s")
         self.region_txt.set(f"已框 {len(self.boxes)} 处：" + "   ".join(parts))
+        self.sel_txt.set(f"选中 #{self.sel + 1} 的生效时段：")
 
-    # ---- 最后一个框（最新画的）生效时段：从/到 当前时间轴位置
-    def _box_start_here(self):
+    def _sel_index(self):
         if not self.boxes:
+            self.sel = None
+            return None
+        if self.sel is None or not (0 <= self.sel < len(self.boxes)):
+            self.sel = len(self.boxes) - 1
+        return self.sel
+
+    # ---- 选中框的生效时段：从/到 当前时间轴位置
+    def _box_start_here(self):
+        i = self._sel_index()
+        if i is None:
             return
-        x1, y1, x2, y2, t0, t1 = self.boxes[-1]
+        x1, y1, x2, y2, t0, t1 = self.boxes[i]
         t = min(max(0.0, self.cur_time), self.dur or 0.0)
         if t >= t1 - 1e-3:
             t1 = float(self.dur or 0.0)
-        self.boxes[-1] = (x1, y1, x2, y2, t, t1)
+        self.boxes[i] = (x1, y1, x2, y2, t, t1)
         self._update_region_text()
         self._redraw()
 
     def _box_end_here(self):
-        if not self.boxes:
+        i = self._sel_index()
+        if i is None:
             return
-        x1, y1, x2, y2, t0, t1 = self.boxes[-1]
+        x1, y1, x2, y2, t0, t1 = self.boxes[i]
         t = min(max(0.0, self.cur_time), self.dur or 0.0)
         if t <= t0 + 1e-3:
             t0 = 0.0
-        self.boxes[-1] = (x1, y1, x2, y2, t0, t)
+        self.boxes[i] = (x1, y1, x2, y2, t0, t)
         self._update_region_text()
         self._redraw()
 
     def _box_full_range(self):
-        if not self.boxes:
+        i = self._sel_index()
+        if i is None:
             return
-        x1, y1, x2, y2, t0, t1 = self.boxes[-1]
-        self.boxes[-1] = (x1, y1, x2, y2, 0.0, float(self.dur or 0.0))
+        x1, y1, x2, y2, t0, t1 = self.boxes[i]
+        self.boxes[i] = (x1, y1, x2, y2, 0.0, float(self.dur or 0.0))
         self._update_region_text()
         self._redraw()
 
     def undo_box(self):
         if self.boxes:
             self.boxes.pop()
+            self.sel = len(self.boxes) - 1 if self.boxes else None
             self._update_region_text()
             self._redraw()
 
+    def del_box(self):
+        i = self._sel_index()
+        if i is None:
+            return
+        self.boxes.pop(i)
+        self.sel = min(i, len(self.boxes) - 1) if self.boxes else None
+        self._update_region_text()
+        self._redraw()
+
     def clear_box(self):
         self.boxes = []
+        self.sel = None
         self._update_region_text()
         self._redraw()
 
@@ -553,6 +641,7 @@ class App(tk.Tk):
         self._cancel = False
         self._got_real = False
         self.btn_go.configure(state="disabled")
+        self.btn_cancel.configure(state="normal")
         # 前 30~60 秒在加载 189 MB 模型，没有任何输出，必须给点反馈。
         # 注意不能用 pbar.start()（不确定模式）：它的动画回调和主循环抢 CPU，
         # 实测把整个处理拖慢一倍，而且会干扰后面的真实进度值。
@@ -746,10 +835,13 @@ class App(tk.Tk):
         name = os.path.splitext(os.path.basename(cropped))[0]
         shutil.rmtree(os.path.join(PROPAINTER, "results", name), ignore_errors=True)
 
+        resize, sub = preset_params(self.preset.get(), cw, ch)
+        if cw * ch > BIG_WINDOW_PX:
+            self._q.put(("log", f"窗口 {cw}×{ch} 较大 → subvideo_length 自动压到 {sub}"))
         cmd = [py, "-u", "inference_propainter.py",
                "--video", cropped, "--mask", small_mask, "--fp16",
-               "--resize_ratio", "1.0"]   # 窗口已经够小，不用再降分辨率
-        self._q.put(("log", "命令: " + " ".join(cmd)))
+               "--resize_ratio", f"{resize}", "--subvideo_length", str(sub)]
+        self._q.put(("log", f"命令（{self.preset.get()}）: " + " ".join(cmd)))
 
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
@@ -791,7 +883,8 @@ class App(tk.Tk):
             else:
                 buf += c
 
-        rc = self._proc.wait()
+        proc = self._proc
+        rc = proc.wait() if proc is not None else -1
         self._proc = None
         if self._cancel:
             self._q.put(("done", None))
@@ -839,10 +932,13 @@ class App(tk.Tk):
                 elif k == "prog":
                     self._got_real = True
                     self.pbar.configure(value=item[1])
-                    self.status.set(f"处理中 {item[1]:.0f}%")
+                    el = time.time() - self._t0
+                    eta = el / item[1] * (100 - item[1]) if item[1] >= 1 else 0.0
+                    self.status.set(f"处理中 {item[1]:.0f}% · 剩约 {_fmt_sec(eta)}")
                 elif k == "done":
                     self._running = False
                     self.btn_go.configure(state="normal")
+                    self.btn_cancel.configure(state="disabled")
                     if item[1]:
                         self.pbar.configure(value=100)
                         self.status.set("完成")
@@ -854,6 +950,7 @@ class App(tk.Tk):
                 elif k == "err":
                     self._running = False
                     self.btn_go.configure(state="normal")
+                    self.btn_cancel.configure(state="disabled")
                     self.pbar.configure(mode="determinate", value=0)
                     self.status.set("出错")
                     self.log(item[1])
@@ -861,6 +958,14 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(100, self._pump)
+
+    def cancel_run(self):
+        """取消按钮：立马上 _cancel + 杀进程树（不等输出队列，否则读阻塞时要等很久）。"""
+        if not self._running:
+            return
+        self._cancel = True
+        self.status.set("正在取消…")
+        self._kill_proc()
 
     def _kill_proc(self):
         """杀干净：只 kill 父进程的话，子进程可能活下来继续占显存。

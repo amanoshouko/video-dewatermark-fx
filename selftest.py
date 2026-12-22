@@ -121,6 +121,15 @@ def verify_cluster(dw):
     j = dw.plan_jobs([(100, 100, 200, 200, 0, 5), (110, 110, 210, 210, 6, 10)], W, H)
     check("时段不重叠且有空档 → 2 个任务", len(j) == 2, str([(x[0], x[1]) for x in j]))
 
+    # —— 显存档位预设 ——
+    check("高画质 → resize 1.0 / subvideo 80",
+          dw.preset_params("高画质", 300, 200) == (1.0, 80))
+    check("省显存 → resize 0.75 / subvideo 24",
+          dw.preset_params("省显存", 300, 200) == (0.75, 24))
+    r, s = dw.preset_params("高画质", 1200, 800)
+    check("大窗口自动降 subvideo ≤ 30", s <= 30, str((r, s)))
+    check("_fmt_sec 90 → 1 分 30 秒", dw._fmt_sec(90) == "1 分 30 秒", dw._fmt_sec(90))
+
 
 def verify_media(dw, ff):
     print("\n[3/5] 媒体：probe / 音轨判定 / 原声合回")
@@ -221,6 +230,23 @@ def verify_ui(dw):
         app._box_full_range()
         check("恢复全片 → 0–10", app.boxes[-1][4] == 0.0 and app.boxes[-1][5] == 10.0,
               str(app.boxes[-1]))
+
+        # 选中任意旧框（不只能改最新那个）+ 删除选中
+        app.dur = 10.0
+        app.boxes = [(10, 10, 50, 50, 0.0, 10.0), (100, 100, 160, 140, 0.0, 10.0)]
+        app.sel = 0
+        app.cur_time = 4.0
+        app._box_end_here()
+        check("时段按钮改的是选中的 #1（前面那个）",
+              app.boxes[0][5] == 4.0 and app.boxes[1][5] == 10.0, str(app.boxes))
+        check("区域文字带 ▶ 标记选中", "▶#1" in app.region_txt.get(), app.region_txt.get())
+        app.del_box()
+        check("删除选中框 → 只剩 1 个（#2）",
+              len(app.boxes) == 1 and app.boxes[0][0] == 100, str(app.boxes))
+        check("删除后选中下标有效", app.sel in (0, None), str(app.sel))
+        check("取消按钮 btn_cancel 在", hasattr(app, "btn_cancel"))
+        check("显存档位下拉 preset_box 在", hasattr(app, "preset_box"))
+        check("默认显存档位 = 高画质", app.preset.get() == "高画质", app.preset.get())
     finally:
         app.destroy()
 
