@@ -1,0 +1,8 @@
+# 运行环境 / 第三方大件（按 README 准备，不进 git）
+ProPainter/
+ffmpeg.exe
+_tmp/
+
+# Python 缓存
+__pycache__/
+*.pyc
