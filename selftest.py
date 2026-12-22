@@ -103,6 +103,24 @@ def verify_cluster(dw):
     ws = [dw._expand_window(c[0], W, H) for c in g]
     check("远框窗口不是整帧", all((x[2] - x[0]) < W // 2 for x in ws), str(ws))
 
+    # —— 时间段任务编排 plan_jobs ——
+    A = (100, 100, 200, 200, 0.0, 5.0)
+    B = (1500, 800, 1700, 900, 5.0, 12.0)
+    j = dw.plan_jobs([A, B], W, H)
+    check("先后不同位置两框 → 2 个任务", len(j) == 2, str([(x[0], x[1]) for x in j]))
+    if len(j) == 2:
+        check("任务1 时段 0–5s", abs(j[0][0]) < 1e-6 and abs(j[0][1] - 5) < 1e-6, str(j[0][:2]))
+        check("任务2 时段 5–12s", abs(j[1][0] - 5) < 1e-6 and abs(j[1][1] - 12) < 1e-6, str(j[1][:2]))
+    j = dw.plan_jobs([(100, 100, 200, 200, 0, 10), (1500, 800, 1700, 900, 0, 10)], W, H)
+    check("同时段远框 → 2 个任务（同区间）", len(j) == 2)
+    j = dw.plan_jobs([(100, 100, 200, 200, 0, 5), (100, 100, 200, 200, 5, 10)], W, H)
+    check("同窗口相邻段 → 合并成 1 个任务 0–10",
+          len(j) == 1 and abs(j[0][1] - 10) < 1e-6, str([(x[0], x[1]) for x in j]))
+    j = dw.plan_jobs([(100, 100, 200, 200, 0, 5), (150, 150, 250, 250, 0, 5)], W, H)
+    check("同时段近邻框 → 1 任务 1 组 2 框", len(j) == 1 and len(j[0][2]) == 2)
+    j = dw.plan_jobs([(100, 100, 200, 200, 0, 5), (110, 110, 210, 210, 6, 10)], W, H)
+    check("时段不重叠且有空档 → 2 个任务", len(j) == 2, str([(x[0], x[1]) for x in j]))
+
 
 def verify_media(dw, ff):
     print("\n[3/5] 媒体：probe / 音轨判定 / 原声合回")
@@ -177,15 +195,32 @@ def verify_ui(dw):
         app.update()
         check("App 建得起来", bool(app.winfo_exists()))
         check("初始没有框", app.boxes == [])
-        app.boxes = [(10, 10, 50, 50), (100, 100, 160, 140)]
+        app.boxes = [(10, 10, 50, 50, 0.0, 10.0), (100, 100, 160, 140, 5.0, 10.0)]
         app._update_region_text()
         check("区域文字显示「已框 2 处」", "已框 2 处" in app.region_txt.get(), app.region_txt.get())
+        check("区域文字带时段", "0.0–10.0s" in app.region_txt.get(), app.region_txt.get())
         app.undo_box()
-        check("撤销上一个框", app.boxes == [(10, 10, 50, 50)], str(app.boxes))
+        check("撤销上一个框", app.boxes == [(10, 10, 50, 50, 0.0, 10.0)], str(app.boxes))
         app.clear_box()
         check("清除全部", app.boxes == [])
         check("开始按钮 btn_go 在", hasattr(app, "btn_go"))
         check("进度条 pbar 在", hasattr(app, "pbar"))
+        check("时间轴滑块在", hasattr(app, "time_scale"))
+        check("时刻显示 time_txt 在", hasattr(app, "time_txt"))
+
+        # 时段按钮：起点/终点 = 当前帧，恢复全片
+        app.dur = 10.0
+        app.boxes = [(10, 10, 50, 50, 0.0, 10.0)]
+        app.cur_time = 3.0
+        app._box_start_here()
+        check("起点=当前帧 → t0=3.0", app.boxes[-1][4] == 3.0, str(app.boxes[-1]))
+        app.cur_time = 7.0
+        app._box_end_here()
+        check("终点=当前帧 → t1=7.0", app.boxes[-1][5] == 7.0, str(app.boxes[-1]))
+        check("区域文字随按钮更新", "3.0–7.0s" in app.region_txt.get(), app.region_txt.get())
+        app._box_full_range()
+        check("恢复全片 → 0–10", app.boxes[-1][4] == 0.0 and app.boxes[-1][5] == 10.0,
+              str(app.boxes[-1]))
     finally:
         app.destroy()
 
@@ -200,8 +235,8 @@ def verify_e2e(dw, ff):
     try:
         src = os.path.join(tmp, "in.mp4")
         r = _run([ff, "-hide_banner", "-loglevel", "error", "-y",
-                  "-f", "lavfi", "-i", "color=c=0x2a6bd4:s=320x180:d=0.6:r=25",
-                  "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6",
+                  "-f", "lavfi", "-i", "color=c=0x2a6bd4:s=320x180:d=1.0:r=25",
+                  "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0",
                   "-vf", "drawbox=x=10:y=10:w=24:h=24:c=yellow:t=fill",
                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
                   "-shortest", src])
@@ -218,7 +253,8 @@ def verify_e2e(dw, ff):
 
         # 直接在主线程调（_run_propainter 只往队列里写，不需要另开线程；
         # 开线程的话旧 App 的 Tk 变量会在非主线程被 GC → Tcl_AsyncDelete）
-        app._run_propainter(src, work, final, [(8, 8, 40, 40)])
+        # 只修 0–0.5s 这一段（分段水印场景），0.5s 之后应该原样保留。
+        app._run_propainter(src, work, final, [(8, 8, 40, 40, 0.0, 0.5)])
         events = []
         while True:
             try:
@@ -230,8 +266,25 @@ def verify_e2e(dw, ff):
         check("e2e 有输出文件", os.path.exists(final))
         if os.path.exists(final):
             check("e2e 输出带原声", dw.has_audio(ff, final))
-            w, h, _ = dw.probe(ff, final)
+            w, h, dur2 = dw.probe(ff, final)
             check("e2e 输出尺寸不变", (w, h) == (320, 180), f"{w}x{h}")
+            check("e2e 输出仍是原时长（分段没截短）", abs(dur2 - app.dur) < 0.15,
+                  f"{dur2:.2f} vs {app.dur:.2f}")
+
+            from PIL import Image as _Im
+
+            def px_at(t):
+                out = os.path.join(tmp, f"f_{t}.png")
+                _run([ff, "-hide_banner", "-loglevel", "error", "-y",
+                      "-ss", str(t), "-i", final, "-frames:v", "1", out])
+                return _Im.open(out).convert("RGB").getpixel((22, 22))
+
+            c_in = px_at(0.25)
+            c_out = px_at(0.75)
+            check("窗口内(0.25s)黄色水印被修掉",
+                  not (c_in[0] > 200 and c_in[1] > 200 and c_in[2] < 120), str(c_in))
+            check("窗口外(0.75s)画面没被动",
+                  c_out[0] > 200 and c_out[1] > 200 and c_out[2] < 120, str(c_out))
         app.destroy()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

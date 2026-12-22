@@ -6,6 +6,9 @@
 在预览画面里拖一个框把水印框住，点开始，剩下的交给它。
 可以框多处水印：距离近/重叠的框合并成一个窗口，远的分成各自独立的小窗口
 依次处理（千万别合成一个大外接矩形，那等于整帧推理、速度优势全没了）。
+每个框还带一个生效时间段 [t0, t1]（默认全片）：拖动时间轴选帧 →「起点/终点 = 当前帧」
+就能把框限定在某个时段（前 5 秒左上、后 5 秒右下这种）；只把该时段裁出来送 ProPainter，
+其余时间原帧直通，贴回时用 setpts 平移 + overlay enable 时间窗。
 输出会把原声无损合回去（-c:a copy；封不进 MP4 时自动降级 aac 192k，没音轨则直接输出）。
 
 为什么用 ProPainter 而不是 ffmpeg delogo：delogo 是把周围像素往中间抹，
@@ -132,6 +135,33 @@ def cluster_boxes(boxes, iw, ih):
     return clusters
 
 
+def plan_jobs(boxes, iw, ih):
+    """带时间段的框 → 任务列表 [(t0, t1, [cluster boxes]), ...]。
+
+    时间轴按所有框的起止点切成区间；区间内活跃（覆盖整段）的框照
+    cluster_boxes 聚类；相邻且同一组的区间合并，避免把同一个窗口切成很多段。
+    """
+    if not boxes:
+        return []
+    pts = sorted(set([float(b[4]) for b in boxes] + [float(b[5]) for b in boxes]))
+    jobs = []   # [t0, t1, key, cluster]
+    for k in range(len(pts) - 1):
+        a, b = pts[k], pts[k + 1]
+        if b - a <= 1e-6:
+            continue
+        active = [bx for bx in boxes
+                  if float(bx[4]) <= a + 1e-9 and float(bx[5]) >= b - 1e-9]
+        if not active:
+            continue
+        for cl in cluster_boxes(active, iw, ih):
+            key = tuple(sorted(tuple(x[:4]) for x in cl))
+            if jobs and jobs[-1][2] == key and abs(jobs[-1][1] - a) < 1e-6:
+                jobs[-1][1] = b
+            else:
+                jobs.append([a, b, key, cl])
+    return [(t0, t1, cl) for (t0, t1, _k, cl) in jobs]
+
+
 def has_audio(ffmpeg, path):
     """原视频有没有音轨（读 ffmpeg -i 的 stderr）。"""
     r = subprocess.run([ffmpeg, "-hide_banner", "-i", path],
@@ -165,7 +195,9 @@ class App(tk.Tk):
         self.frame_img = None       # 原始尺寸的预览帧
         self._photo = None
         self.scale = 1.0
-        self.boxes = []             # 原图坐标 [(x1,y1,x2,y2), …]，可框多处水印
+        self.boxes = []             # [(x1,y1,x2,y2,t0,t1), …] 原图坐标 + 生效时间段
+        self.cur_time = 0.0         # 时间轴当前定位（秒）
+        self._seek_job = None
         self._drag = None
         self._rect_id = None
         self._proc = None
@@ -206,6 +238,17 @@ class App(tk.Tk):
         self.canvas.bind("<B1-Motion>", self._drag_move)
         self.canvas.bind("<ButtonRelease-1>", self._drag_end)
 
+        # 时间轴：拖动跳帧，看哪一帧的构图
+        tbar = ttk.Frame(pv)
+        tbar.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        tbar.columnconfigure(0, weight=1)
+        self.time_var = tk.DoubleVar(value=0.0)
+        self.time_scale = ttk.Scale(tbar, from_=0.0, to=1.0, variable=self.time_var,
+                                    command=self._on_time_slide)
+        self.time_scale.grid(row=0, column=0, sticky="ew")
+        self.time_txt = tk.StringVar(value="0.00 s")
+        ttk.Label(tbar, textvariable=self.time_txt, width=8).grid(row=0, column=1, padx=(8, 0))
+
         # 区域 + 选项
         cfg = ttk.LabelFrame(root, text="水印区域", padding=8)
         cfg.grid(row=3, column=0, sticky="ew", pady=(10, 0))
@@ -216,15 +259,26 @@ class App(tk.Tk):
         ttk.Button(cfg, text="清除全部", command=self.clear_box, width=10).grid(
             row=0, column=5, sticky="e", padx=(6, 0))
 
+        # 最新画的框的生效时段（默认全片；可用时间轴定位后一键改成 从/到 当前帧）
+        tbox = ttk.Frame(cfg)
+        tbox.grid(row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        ttk.Label(tbox, text="最后一个框的生效时段：", foreground="#666").pack(side="left")
+        ttk.Button(tbox, text="起点 = 当前帧", command=self._box_start_here, width=13).pack(
+            side="left", padx=(6, 0))
+        ttk.Button(tbox, text="终点 = 当前帧", command=self._box_end_here, width=13).pack(
+            side="left", padx=(6, 0))
+        ttk.Button(tbox, text="恢复全片", command=self._box_full_range, width=10).pack(
+            side="left", padx=(6, 0))
+
         ttk.Label(cfg, text="半分辨率重建 · 处理速度约 1.4 秒/帧",
-                  foreground="#666").grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+                  foreground="#666").grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         self.btn_go = ttk.Button(cfg, text="开始处理", command=self.start, width=13)
-        self.btn_go.grid(row=1, column=4, sticky="e", pady=(8, 0))
+        self.btn_go.grid(row=2, column=4, sticky="e", pady=(8, 0))
         self.pbar = ttk.Progressbar(cfg, mode="determinate", maximum=100)
-        self.pbar.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(10, 0), padx=(0, 8))
+        self.pbar.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(10, 0), padx=(0, 8))
         ttk.Label(cfg, textvariable=self.status, foreground="#666").grid(
-            row=2, column=4, sticky="e", pady=(10, 0))
+            row=3, column=4, sticky="e", pady=(10, 0))
 
         # 日志
         lf = ttk.LabelFrame(root, text="日志", padding=6)
@@ -259,16 +313,42 @@ class App(tk.Tk):
         self.info_txt.set(f"{self.vw}×{self.vh}  {self.dur:.1f} 秒")
         self.boxes = []
         self.region_txt.set("在画面上拖框把水印圈住（可框多处）")
+        self.time_scale.configure(to=max(0.01, self.dur or 1.0))
         self._load_preview()
 
     def _load_preview(self):
+        # 取 1/3 处的帧，避开片头黑场
+        t = max(0.5, self.dur / 3) if self.dur else 0.0
+        if self.dur:
+            t = min(t, max(0.0, self.dur - 0.05))
+        self.time_var.set(t)
+        self._load_frame(t)
+
+    def _on_time_slide(self, value=None):
+        if self.frame_img is None or not self.video.get():
+            return
+        try:
+            t = float(self.time_var.get())
+        except Exception:
+            return
+        self.time_txt.set(f"{t:.2f} s")
+        if self._seek_job:
+            try:
+                self.after_cancel(self._seek_job)
+            except Exception:
+                pass
+        # 拖动时 120ms 防抖，避免一拖动就发十几条 ffmpeg
+        self._seek_job = self.after(120, lambda: self._load_frame(t))
+
+    def _load_frame(self, t):
+        self._seek_job = None
         ff = find_ffmpeg()
         v = self.video.get()
+        if not ff or not v:
+            return
         tmp = os.path.join(tempfile.gettempdir(), "dw_preview.png")
-        # 取 1/3 处的帧，避开片头黑场
-        t = max(0.5, self.dur / 3) if self.dur else 1.0
         subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
-                        "-ss", f"{t:.2f}", "-i", v, "-frames:v", "1", tmp],
+                        "-ss", f"{t:.3f}", "-i", v, "-frames:v", "1", tmp],
                        creationflags=CREATE_NO_WINDOW)
         if not os.path.exists(tmp):
             return
@@ -277,6 +357,8 @@ class App(tk.Tk):
             os.remove(tmp)
         except OSError:
             pass
+        self.cur_time = t
+        self.time_txt.set(f"{t:.2f} s")
         self._redraw()
 
     def _redraw(self):
@@ -295,14 +377,16 @@ class App(tk.Tk):
         self._ox, self._oy = ox, oy
         self.canvas.create_image(ox, oy, image=self._photo, anchor="nw")
         self._rect_id = None
-        for n, (x1, y1, x2, y2) in enumerate(self.boxes, 1):
+        for n, (x1, y1, x2, y2, t0, t1) in enumerate(self.boxes, 1):
+            active = t0 - 1e-6 <= self.cur_time <= t1 + 1e-6
+            col = "#4ade80" if active else "#8b93a1"
             self.canvas.create_rectangle(
                 ox + x1 * self.scale, oy + y1 * self.scale,
                 ox + x2 * self.scale, oy + y2 * self.scale,
-                outline="#4ade80", width=2)
+                outline=col, width=2)
             self.canvas.create_text(
                 ox + x1 * self.scale + 4, oy + y1 * self.scale + 3, anchor="nw",
-                text=str(n), fill="#4ade80", font=("Consolas", 10, "bold"))
+                text=str(n), fill=col, font=("Consolas", 10, "bold"))
 
     # ---------------------------------------------------------- 框选
     def _to_img(self, ev):
@@ -335,7 +419,8 @@ class App(tk.Tk):
         if x2 - x1 < 4 or y2 - y1 < 4:
             self._drag = None
             return
-        self.boxes.append((int(x1), int(y1), int(x2), int(y2)))
+        self.boxes.append((int(x1), int(y1), int(x2), int(y2),
+                           0.0, float(self.dur or 0.0)))
         self._drag = None
         self._update_region_text()
         self._redraw()
@@ -344,9 +429,41 @@ class App(tk.Tk):
         if not self.boxes:
             self.region_txt.set("在画面上拖框把水印圈住（可框多处）")
             return
-        parts = [f"#{i} {x2-x1}×{y2-y1} @({x1},{y1})"
-                 for i, (x1, y1, x2, y2) in enumerate(self.boxes, 1)]
+        parts = []
+        for i, (x1, y1, x2, y2, t0, t1) in enumerate(self.boxes, 1):
+            parts.append(f"#{i} {x2-x1}×{y2-y1} @({x1},{y1}) {t0:.1f}–{t1:.1f}s")
         self.region_txt.set(f"已框 {len(self.boxes)} 处：" + "   ".join(parts))
+
+    # ---- 最后一个框（最新画的）生效时段：从/到 当前时间轴位置
+    def _box_start_here(self):
+        if not self.boxes:
+            return
+        x1, y1, x2, y2, t0, t1 = self.boxes[-1]
+        t = min(max(0.0, self.cur_time), self.dur or 0.0)
+        if t >= t1 - 1e-3:
+            t1 = float(self.dur or 0.0)
+        self.boxes[-1] = (x1, y1, x2, y2, t, t1)
+        self._update_region_text()
+        self._redraw()
+
+    def _box_end_here(self):
+        if not self.boxes:
+            return
+        x1, y1, x2, y2, t0, t1 = self.boxes[-1]
+        t = min(max(0.0, self.cur_time), self.dur or 0.0)
+        if t <= t0 + 1e-3:
+            t0 = 0.0
+        self.boxes[-1] = (x1, y1, x2, y2, t0, t)
+        self._update_region_text()
+        self._redraw()
+
+    def _box_full_range(self):
+        if not self.boxes:
+            return
+        x1, y1, x2, y2, t0, t1 = self.boxes[-1]
+        self.boxes[-1] = (x1, y1, x2, y2, 0.0, float(self.dur or 0.0))
+        self._update_region_text()
+        self._redraw()
 
     def undo_box(self):
         if self.boxes:
@@ -376,9 +493,14 @@ class App(tk.Tk):
 
         pad = 8
         boxes = []
-        for (x1, y1, x2, y2) in self.boxes:
+        for (x1, y1, x2, y2, t0, t1) in self.boxes:
+            t0 = min(max(0.0, float(t0)), self.dur)
+            t1 = min(max(0.0, float(t1)), self.dur)
+            if t1 - t0 < 0.04:                     # 时段退化就按全片算
+                t1 = float(self.dur)
+                t0 = 0.0
             boxes.append((max(0, x1 - pad), max(0, y1 - pad),
-                          min(self.vw, x2 + pad), min(self.vh, y2 + pad)))
+                          min(self.vw, x2 + pad), min(self.vh, y2 + pad), t0, t1))
 
         # 先看有没有别的任务在跑 —— 两个一起抢显存是最常见的卡死原因
         others = self._other_running()
@@ -551,16 +673,13 @@ class App(tk.Tk):
         shutil.copy2(video, local)
 
         iw, ih = self.vw, self.vh
-        clusters = cluster_boxes(boxes, iw, ih)
-        if len(clusters) != len(boxes):
-            self._q.put(("log", f"{len(boxes)} 个框按距离合并成 {len(clusters)} 个处理窗口"))
-        else:
-            self._q.put(("log", f"共 {len(clusters)} 个处理窗口"))
+        jobs = plan_jobs(boxes, iw, ih)
+        n = len(jobs)
+        self._q.put(("log", f"共 {len(boxes)} 个框 → {n} 个任务（按时间段 + 窗口聚类）"))
 
         cur = local
-        n = len(clusters)
-        for ci, cluster in enumerate(clusters):
-            cur = self._process_cluster(py, cur, work, cluster, ci, n)
+        for ji, (t0, t1, cluster) in enumerate(jobs):
+            cur = self._process_cluster(py, cur, work, cluster, ji, n, t0, t1)
             if cur is None:
                 return
 
@@ -587,8 +706,11 @@ class App(tk.Tk):
 
         self._q.put(("done", final))
 
-    def _process_cluster(self, py, cur, work, cluster, ci, n):
-        """处理一个裁剪窗口（可含多个近邻框），返回贴回后的视频路径。"""
+    def _process_cluster(self, py, cur, work, cluster, ci, n, t0=0.0, t1=None):
+        """处理一个时间段 + 裁剪窗口（可含多个近邻框），返回贴回后的视频路径。"""
+        if t1 is None:
+            t1 = float(self.dur or 0.0)
+        full = (t0 <= 1e-6 and t1 >= float(self.dur or 0.0) - 1e-3)
         x1 = min(b[0] for b in cluster); y1 = min(b[1] for b in cluster)
         x2 = max(b[2] for b in cluster); y2 = max(b[3] for b in cluster)
         ww, wh = x2 - x1, y2 - y1
@@ -599,20 +721,23 @@ class App(tk.Tk):
         ch -= ch % 2
 
         cropped = os.path.join(work, f"crop_{ci}.mp4")
-        r = subprocess.run([find_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
-                            "-i", cur, "-vf", f"crop={cw}:{ch}:{cx}:{cy}",
-                            "-an", cropped],
-                           capture_output=True, creationflags=CREATE_NO_WINDOW)
+        cut = [find_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y"]
+        if not full:
+            cut += ["-ss", f"{t0:.3f}", "-t", f"{max(0.04, t1 - t0):.3f}"]
+        cut += ["-i", cur, "-vf", f"crop={cw}:{ch}:{cx}:{cy}", "-an", cropped]
+        r = subprocess.run(cut, capture_output=True, creationflags=CREATE_NO_WINDOW)
         if r.returncode != 0:
             self._q.put(("err", "裁剪失败：" + (r.stderr or b"").decode("utf-8", "replace")[-300:]))
             return None
-        self._q.put(("log", f"[窗口 {ci+1}/{n}] 只处理水印周围 {cw}×{ch}（原画面 {self.vw}×{self.vh}）"))
+        span = "" if full else f" · 只处理 {t0:.1f}–{t1:.1f}s"
+        self._q.put(("log", f"[窗口 {ci+1}/{n}] 只处理水印周围 {cw}×{ch}（原画面 {self.vw}×{self.vh}）{span}"))
 
         # 小图里的 mask：窗口内的每个水印框都涂白
         m = Image.new("L", (cw, ch), 0)
         from PIL import ImageDraw
         d = ImageDraw.Draw(m)
-        for (bx1, by1, bx2, by2) in cluster:
+        for b in cluster:
+            bx1, by1, bx2, by2 = b[:4]
             d.rectangle([max(0, bx1 - cx), max(0, by1 - cy),
                          min(cw, bx2 - cx) - 1, min(ch, by2 - cy) - 1], fill=255)
         small_mask = os.path.join(work, f"mask_{ci}.png")
@@ -686,15 +811,17 @@ class App(tk.Tk):
         _make_feather(cw, ch, feather, edge=20)
 
         step = os.path.join(work, f"step_{ci}.mp4")
-        fc = (f"[1:v]scale={cw}:{ch},setsar=1[fg];"
+        # 只在该任务的时间窗内叠（setpts 把结果流平移到 t0，enable 到 t1 截止）；
+        # 中间步骤用 crf 14 近无损，多窗口连续贴回不至于越贴越糊。
+        fc = (f"[1:v]scale={cw}:{ch},setsar=1,setpts=PTS+{t0:.3f}/TB[fg];"
               f"[2:v]format=gray,scale={cw}:{ch}[ma];"
               f"[fg][ma]alphamerge[al];"
-              f"[0:v][al]overlay={cx}:{cy}:format=auto")
+              f"[0:v][al]overlay={cx}:{cy}:format=auto:enable='between(t,{t0:.3f},{t1:.3f})':eof_action=pass[v]")
         r = subprocess.run(
             [find_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
              "-i", cur, "-i", res, "-loop", "1", "-i", feather,
-             "-filter_complex", fc, "-shortest",
-             "-c:v", "libx264", "-crf", "16", "-preset", "medium",
+             "-filter_complex", fc, "-map", "[v]",
+             "-c:v", "libx264", "-crf", "14", "-preset", "medium",
              "-pix_fmt", "yuv420p", "-an", step],
             capture_output=True, creationflags=CREATE_NO_WINDOW)
         if r.returncode != 0:

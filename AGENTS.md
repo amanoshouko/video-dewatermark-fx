@@ -53,15 +53,19 @@ F:\视频去水印\
 | `find_ffmpeg()` / `probe()` / `has_audio()` | ffmpeg 定位、读尺寸时长、判音轨 |
 | `_expand_window(box, iw, ih)` | 水印框 → 裁剪窗口（`pad = max(32, min(160, max(w,h)*0.4))`）|
 | `cluster_boxes(boxes, iw, ih)` | 多框按「窗口是否相交」聚类；近的合组、远的拆开 |
+| `plan_jobs(boxes, iw, ih)` | 带时间段的框 → 任务列表 `[(t0,t1,[cluster,…]), …]`：时间轴按所有起止点切区间 → 区间内活跃框聚类 → 相邻同组区间合并 |
 | `_make_feather(w, h, path, edge=20)` | 贴回用的羽化 alpha |
-| `App` | tkinter 主窗；`boxes` 是 `[(x1,y1,x2,y2), …]` |
-| `App._run_propainter(video, work, final, boxes)` | 聚类 → 逐窗口 `_process_cluster` → 合原声 |
-| `App._process_cluster(py, cur, work, cluster, ci, n)` | 裁剪→mask→ProPainter→羽化贴回，返回下一步视频路径 |
+| `App` | tkinter 主窗；`boxes` 是 `[(x1,y1,x2,y2,t0,t1), …]`；`cur_time` 是时间轴当前秒数 |
+| `App._on_time_slide` / `_load_frame` | 时间轴滑块跳帧（120ms 防抖）；`cur_time` 随之更新 |
+| `App._box_start_here` / `_box_end_here` / `_box_full_range` | 把最新框的 t0 / t1 改成当前帧 / 恢复全片 |
+| `App._run_propainter(video, work, final, boxes)` | `plan_jobs` → 逐任务 `_process_cluster` → 合原声 |
+| `App._process_cluster(py, cur, work, cluster, ci, n, t0, t1)` | 裁剪（按时段 `-ss/-t`）→mask→ProPainter→时间窗羽化贴回，返回下一步视频路径 |
 
-流程：`start()` → `_run_propainter()` → 每个 cluster：
-`crop_<i>.mp4` → `inference_propainter.py --video … --mask … --fp16 --resize_ratio 1.0`
-→ `results/crop_<i>/inpaint_out.mp4` → fg 叠回 `cur`（`step_<i>.mp4`）→ 下一窗口
-→ 最后 `-map 0:v:0 -map 1:a:0? -c:v copy -c:a copy -shortest` 合原声（失败降级 aac 192k）。
+流程：`start()` → `_run_propainter()` → `jobs = plan_jobs(...)`，每个 job `(t0, t1, cluster)`：
+`crop_<i>.mp4`（`-ss t0 -t (t1-t0)`，全片则不加）→ `inference_propainter.py --video … --mask … --fp16 --resize_ratio 1.0`
+→ `results/crop_<i>/inpaint_out.mp4` → 贴回 `cur`（`step_<i>.mp4`）：
+filter 用 `[1:v]scale,setpts=PTS+t0/TB[fg]` + `[0:v][al]overlay=…:enable='between(t,t0,t1)':eof_action=pass[v]`，crf 14
+→ 下一任务 → 最后 `-map 0:v:0 -map 1:a:0? -c:v copy -c:a copy -shortest` 合原声（失败降级 aac 192k）。
 
 ---
 
@@ -108,6 +112,9 @@ F:\视频去水印\   ← 唯一实体，改这里
 |---|---|---|
 | **整帧跑** | 5.9 秒素材要 30 分钟；8 GB 显存不够 | 只裁 `_expand_window` 的小窗口 |
 | **多框合成大框** | 拼接区域涨回整帧，速度优势没了 | `cluster_boxes()` 按窗口相交聚类 |
+| **分段水印** | 前 5 秒左上、后 5 秒右下；整片框着跑白修干净画面 | 框带 `[t0,t1]`；`plan_jobs()` 切时段；贴回用 `setpts` 位移 + `overlay enable` 只在该窗生效 |
+| **时间窗贴回别用 `-shortest`** | 加 `-shortest` 可能把输出截短；filter 不加也能在 main 结段时自然结束 | 用 `-map [v]` + `eof_action=pass`；e2e 验证过输出仍是原时长 |
+| **中间步骤越贴越糊** | 多窗口连续 re-encode | `step_<i>.mp4` 用 `-crf 14`（不是 16）|
 | **输出没声音** | 旧版合成用 `-an`，成品无声 | 已合回原声（copy→aac 降级→无音轨直接出）|
 | **封不进 MP4 的音轨** | MKV 里 PCM/Opus 直接 copy 进 mp4 会失败 | 自动降级 `-c:a aac -b:a 192k` |
 | **strong kill 留僵尸** | 只 kill 父进程，ProPainter 子进程占着 6.4 GB 显存不放 | `taskkill /F /T` 杀整棵进程树 |
